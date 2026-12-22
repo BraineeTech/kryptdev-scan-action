@@ -1,0 +1,193 @@
+name: KryptDev scan
+description: >-
+  Inventory the cryptography in a repository and write a CycloneDX 1.6 CBOM.
+  The scanner runs in a signed container with no network access and a
+  read-only view of the code, so source never leaves the runner.
+author: BraineeTech
+
+inputs:
+  image:
+    description: >-
+      Scanner image pinned by digest (ghcr.io/...@sha256:...). Its signature
+      is verified before it runs unless verify is false.
+    required: true
+  path:
+    description: Directory to scan, relative to the workspace.
+    default: "."
+  format:
+    description: "Output format: cyclonedx, json, findings or csv."
+    default: cyclonedx
+  output:
+    description: Output file name, relative to the workspace.
+    default: kryptdev.cdx.json
+  strict:
+    description: Fail when coverage is partial (skipped, unparsable or unreached files).
+    default: "false"
+  timeout:
+    description: Wall-clock limit for the scan, e.g. 10m.
+    default: 10m
+  verify:
+    description: >-
+      Verify the image's keyless signature before running it. Set false only
+      for an image built earlier in the same job.
+    default: "true"
+  certificate-identity:
+    description: Signing identity the image must carry.
+    default: https://github.com/BraineeTech/kryptdev/.github/workflows/release-engine.yml@refs/heads/main
+  api-token:
+    description: >-
+      KryptDev ingest token (kdi_...), from a secret. When set, the CBOM is
+      uploaded to KryptDev after the scan (format must be cyclonedx). When
+      empty, nothing leaves the runner.
+    default: ""
+  api-url:
+    description: KryptDev API base URL.
+    default: https://api.kryptdev.com
+
+outputs:
+  output:
+    description: Path of the written file.
+    value: ${{ steps.scan.outputs.output }}
+  ingest-id:
+    description: Id of the stored upload, when api-token was set.
+    value: ${{ steps.upload.outputs.id }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check inputs
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        SCAN_PATH: ${{ inputs.path }}
+        FORMAT: ${{ inputs.format }}
+        OUTPUT: ${{ inputs.output }}
+        TIMEOUT: ${{ inputs.timeout }}
+        VERIFY: ${{ inputs.verify }}
+        STRICT: ${{ inputs.strict }}
+      run: |
+        set -euo pipefail
+        fail() { echo "::error::$1"; exit 1; }
+        case "$FORMAT" in cyclonedx|json|findings|csv) ;; *) fail "format must be cyclonedx, json, findings or csv";; esac
+        [[ "$TIMEOUT" =~ ^[0-9]+(s|m|h)$ ]] || fail "timeout must look like 30s, 10m or 1h"
+        [[ "$VERIFY" == true || "$VERIFY" == false ]] || fail "verify must be true or false"
+        [[ "$STRICT" == true || "$STRICT" == false ]] || fail "strict must be true or false"
+        # The image reaches docker and cosign as an argument: it must be a plain reference,
+        # [registry[:port]/]name[/name...][:tag][@sha256:digest], and never look like an option.
+        [[ "$IMAGE" != -* ]] || fail "image must not start with '-'"
+        comp='[a-z0-9]+(([.]|_|__|-+)[a-z0-9]+)*'
+        host='[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?'
+        ref_re="^($host/)?$comp(/$comp)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[0-9a-f]{64})?\$"
+        [[ "${#IMAGE}" -le 512 && "$IMAGE" =~ $ref_re ]] || fail "image is not a valid image reference"
+        if [[ "$VERIFY" == true && ! "$IMAGE" =~ ^[a-z0-9./-]+@sha256:[0-9a-f]{64}$ ]]; then
+          fail "image must be pinned by digest (name@sha256:...)"
+        fi
+        for p in "$SCAN_PATH" "$OUTPUT"; do
+          [[ "$p" != *$'\n'* && "$p" != *$'\r'* ]] || fail "path and output must not contain line breaks"
+          [[ "$p" != /* && "$p" != *..* ]] || fail "path and output must stay inside the workspace: $p"
+        done
+        [[ -n "$OUTPUT" && "$OUTPUT" != */ && "$(basename -- "$OUTPUT")" != . ]] || fail "output must name a file"
+        [[ -d "$GITHUB_WORKSPACE/$SCAN_PATH" ]] || fail "path is not a directory: $SCAN_PATH"
+
+    - name: Install cosign
+      if: inputs.verify == 'true'
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+    - name: Verify image signature
+      if: inputs.verify == 'true'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        IDENTITY: ${{ inputs.certificate-identity }}
+      run: |
+        cosign verify --certificate-identity "$IDENTITY" \
+          --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE" > /dev/null
+        echo "Signature verified for $IMAGE"
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        SCAN_PATH: ${{ inputs.path }}
+        FORMAT: ${{ inputs.format }}
+        OUTPUT: ${{ inputs.output }}
+        TIMEOUT: ${{ inputs.timeout }}
+        STRICT: ${{ inputs.strict }}
+      run: |
+        set -euo pipefail
+        fail() { echo "::error::$1"; exit 1; }
+        # Symlinks in the checked-out code must not lead the scan or the output out of the
+        # workspace: every directory is checked after resolving it.
+        ws="$(cd "$GITHUB_WORKSPACE" && pwd -P)"
+        inside() { [[ "$1" == "$ws" || "$1" == "$ws/"* ]]; }
+        src="$(cd "$GITHUB_WORKSPACE/$SCAN_PATH" && pwd -P)"
+        inside "$src" || fail "path resolves outside the workspace: $SCAN_PATH"
+        want="$(dirname "$GITHUB_WORKSPACE/$OUTPUT")"
+        # Before creating anything, the deepest part of the output directory that exists (or is a
+        # symlink, dangling or not) must already resolve inside the workspace.
+        have="$want"
+        while [[ ! -e "$have" && ! -L "$have" ]]; do have="$(dirname "$have")"; done
+        have="$(cd "$have" && pwd -P)" || fail "output directory cannot be created: $OUTPUT"
+        inside "$have" || fail "output resolves outside the workspace: $OUTPUT"
+        mkdir -p "$want"
+        outdir="$(cd "$want" && pwd -P)"
+        inside "$outdir" || fail "output resolves outside the workspace: $OUTPUT"
+        out="$outdir/$(basename -- "$OUTPUT")"
+        args=(scan --format "$FORMAT" --timeout "$TIMEOUT" --name "${GITHUB_REPOSITORY#*/}")
+        [[ "$STRICT" == true ]] && args+=(--strict)
+        # No network, read-only code and root filesystem, no capabilities, and nothing writable
+        # mounted: the result comes back on standard output and the runner writes the file. With
+        # rootless Docker the container's user maps to another host user, which could not write
+        # into the workspace.
+        tmp="$(mktemp "$outdir/.kryptdev-XXXXXX")"
+        trap 'rm -f "$tmp"' EXIT
+        rc=0
+        docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+          --memory 4g --memory-swap 4g --pids-limit 256 \
+          --user "$(id -u):$(id -g)" -v "$src:/src:ro" \
+          "$IMAGE" "${args[@]}" /src > "$tmp" || rc=$?
+        # As with -o: the result is kept when it was written, including when --strict fails (3).
+        if [[ "$rc" == 0 || "$rc" == 3 ]]; then
+          # -T: if the output name is a symlink to a directory, replace the link rather than move
+          # the file into wherever it points (GNU mv; the action runs on Linux runners).
+          mv -T -- "$tmp" "$out"
+          echo "output=$OUTPUT" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$rc"
+
+    - name: Upload to KryptDev
+      id: upload
+      if: inputs.api-token != ''
+      shell: bash
+      env:
+        TOKEN: ${{ inputs.api-token }}
+        API_URL: ${{ inputs.api-url }}
+        FORMAT: ${{ inputs.format }}
+        OUTPUT: ${{ inputs.output }}
+      run: |
+        set -euo pipefail
+        fail() { echo "::error::$1"; exit 1; }
+        [[ "$FORMAT" == cyclonedx ]] || fail "api-token needs format: cyclonedx"
+        [[ "$TOKEN" =~ ^kdi_[A-Za-z0-9_-]{43}$ ]] || fail "api-token is not a KryptDev ingest token"
+        [[ "$API_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || fail "api-url must be https://host"
+        # Run ids are unique on GitHub; the hash tells apart several uploads in one run. A retry of
+        # this step (or of curl) sends the same key, so KryptDev stores the CBOM once.
+        part=$(printf '%s %s %s' "$GITHUB_REPOSITORY" "$GITHUB_JOB" "$OUTPUT" | sha256sum | cut -c1-16)
+        key="gh/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$part"
+        body=$(mktemp)
+        # The token goes in a header file, not on the command line.
+        status=$(curl -sS --retry 3 --retry-connrefused --retry-delay 5 --max-time 120 \
+          -o "$body" -w '%{http_code}' -X POST "$API_URL/v1/ingest" \
+          -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
+          -H 'Content-Type: application/vnd.cyclonedx+json' \
+          -H "Idempotency-Key: $key" \
+          -H "X-KryptDev-Repository: $GITHUB_REPOSITORY" \
+          -H "X-KryptDev-Commit: $GITHUB_SHA" \
+          -H "X-KryptDev-Ref: $GITHUB_REF" \
+          --data-binary "@$GITHUB_WORKSPACE/$OUTPUT") || fail "could not reach $API_URL"
+        if [[ "$status" != 200 && "$status" != 201 ]]; then
+          fail "KryptDev refused the upload (HTTP $status): $(jq -r '.error // "unknown"' "$body" 2>/dev/null || echo unknown)"
+        fi
+        echo "id=$(jq -r .id "$body")" >> "$GITHUB_OUTPUT"
+        jq -r '"Uploaded to KryptDev: \(.components) components, \(.quantumVulnerable) quantum-vulnerable, coverage \(if .partial then "partial" else "complete" end)\(if .replayed then " (already stored)" else "" end)."' "$body"
